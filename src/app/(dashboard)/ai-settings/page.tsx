@@ -29,7 +29,7 @@ export default async function AiSettingsPage() {
       <PageHeader title="AI Configuration" description="How the AI receptionist behaves in website chats. Factual answers come only from the Knowledge Base." />
 
       <Notice tone="green" title="AI receptionist is live">
-        Replies use Claude with your Knowledge Base, services and opening hours. Booking, rescheduling and cancellation are checked against the database. ANTHROPIC_API_KEY must be set on the server.
+        Replies use Claude with your Knowledge Base, services and opening hours. Booking, rescheduling and cancellation are checked against the database. The matching key (ANTHROPIC_API_KEY or GROQ_API_KEY) must be set on the server.
       </Notice>
       {!owner && <Notice tone="blue" title="Read-only">Only clinic owners can change AI settings.</Notice>}
 
@@ -46,12 +46,14 @@ export default async function AiSettingsPage() {
                 <label className={labelCls} htmlFor="provider">AI provider</label>
                 <select id="provider" name="provider" defaultValue={s.provider} disabled={!owner} className={inputCls}>
                   <option value="anthropic">Anthropic Claude</option>
+                  <option value="groq">Groq (free tier available)</option>
                 </select>
-                <p className="mt-1 text-xs text-slate-500">Other providers can be added through the provider abstraction later.</p>
+                <p className="mt-1 text-xs text-slate-500">Claude needs ANTHROPIC_API_KEY. Groq needs GROQ_API_KEY.</p>
               </div>
               <div>
                 <label className={labelCls} htmlFor="model">Model</label>
                 <input id="model" name="model" defaultValue={s.model} required disabled={!owner} className={inputCls} />
+                <p className="mt-1 text-xs text-slate-500">Claude: claude-haiku-5-5. Groq: llama-3.3-70b-versatile.</p>
               </div>
               <div>
                 <label className={labelCls} htmlFor="max_response_tokens">Maximum response length (tokens)</label>
