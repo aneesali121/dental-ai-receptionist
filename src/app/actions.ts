@@ -390,7 +390,7 @@ export async function saveAiSettingsAction(_prev: ActionState, formData: FormDat
     const { supabase, clinic, role } = await clinicContext();
     requireRole(role, ['owner']);
     const schema = z.object({
-      provider: z.enum(['anthropic']),
+      provider: z.enum(['anthropic', 'groq']),
       model: z.string().trim().min(3, 'Enter a model name').max(80),
       system_instructions: z.string().trim().max(4000).or(z.literal('')).transform((v) => v || null),
       welcome_message: z.string().trim().min(1, 'Enter a welcome message').max(500),
