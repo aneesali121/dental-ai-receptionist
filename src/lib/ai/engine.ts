@@ -1,9 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AdminClient } from '@/lib/supabase/admin';
-import { executeTool, TOOL_DEFINITIONS } from '@/lib/booking/tools';
+import { executeTool, TOOL_DEFINITIONS, type ToolContext } from '@/lib/booking/tools';
 import type { OpeningHours } from '@/lib/booking/availability';
 import { buildSystemPrompt } from './prompt';
 
+export type AiProvider = 'anthropic' | 'groq';
 export type AiFailureReason = 'not_configured' | 'busy' | 'failed';
 
 export class AiUnavailableError extends Error {
@@ -14,13 +15,16 @@ export class AiUnavailableError extends Error {
 
 const MAX_TOOL_ROUNDS = 6;
 const REQUEST_TIMEOUT_MS = 25_000;
+const ANTHROPIC_DEFAULT_MODEL = 'claude-haiku-5-5';
+export const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-let client: Anthropic | null = null;
-function getClient(): Anthropic {
+let anthropicClient: Anthropic | null = null;
+function getAnthropicClient(): Anthropic {
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) throw new AiUnavailableError('not_configured');
-  if (!client) client = new Anthropic({ apiKey: key, maxRetries: 2, timeout: REQUEST_TIMEOUT_MS });
-  return client;
+  if (!anthropicClient) anthropicClient = new Anthropic({ apiKey: key, maxRetries: 2, timeout: REQUEST_TIMEOUT_MS });
+  return anthropicClient;
 }
 
 export interface HistoryRow {
@@ -28,12 +32,14 @@ export interface HistoryRow {
   body: string;
 }
 
+export type ChatTurn = { role: 'user' | 'assistant'; content: string };
+
 /**
- * Converts stored messages into Claude's turn format: patient = user, AI and staff = assistant.
+ * Converts stored messages into alternating turns: patient = user, AI and staff = assistant.
  * Consecutive same-role turns are merged, leading assistant turns are dropped, system notices are skipped.
  */
-export function toClaudeMessages(history: HistoryRow[]): Anthropic.MessageParam[] {
-  const out: { role: 'user' | 'assistant'; content: string }[] = [];
+export function toClaudeMessages(history: HistoryRow[]): ChatTurn[] {
+  const out: ChatTurn[] = [];
   for (const m of history) {
     if (m.sender === 'system') continue;
     const role = m.sender === 'patient' ? 'user' : 'assistant';
@@ -46,26 +52,39 @@ export function toClaudeMessages(history: HistoryRow[]): Anthropic.MessageParam[
   return out;
 }
 
+/** Converts the Anthropic-style tool definitions to the OpenAI/Groq function format. */
+export function toOpenAiTools(tools: Anthropic.Tool[]) {
+  return tools.map((t) => ({
+    type: 'function' as const,
+    function: { name: t.name, description: t.description ?? '', parameters: t.input_schema },
+  }));
+}
+
+type OpenAiToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
+type OpenAiMessage =
+  | { role: 'system' | 'user' | 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string };
+
+type GroqResponse = {
+  choices?: { message?: { content?: string | null; tool_calls?: OpenAiToolCall[] } }[];
+};
+
 export interface EngineInput {
   admin: AdminClient;
   clinic: { id: string; name: string; timezone: string; address: string | null; phone: string | null; email: string | null; opening_hours: OpeningHours };
-  settings: { model: string; max_response_tokens: number; system_instructions: string | null; provider: string } | null;
+  settings: { provider: string; model: string; max_response_tokens: number; system_instructions: string | null } | null;
   conversationId: string;
   visitorName: string | null;
 }
 
-/** Runs one patient turn through Claude, executing tools until Claude returns a text reply. */
+/** Runs one patient turn through the configured provider, executing tools until a text reply is produced. */
 export async function generateReply(input: EngineInput): Promise<string> {
   const { admin, clinic, settings, conversationId, visitorName } = input;
-  if (settings && settings.provider !== 'anthropic') throw new AiUnavailableError('failed');
+  const provider: AiProvider = settings?.provider === 'groq' ? 'groq' : 'anthropic';
+  const maxTokens = settings?.max_response_tokens ?? 400;
 
   const [{ data: services }, { data: knowledge }, { data: history }] = await Promise.all([
-    admin
-      .from('services')
-      .select('name, description, duration_minutes, price')
-      .eq('clinic_id', clinic.id)
-      .eq('active', true)
-      .order('name'),
+    admin.from('services').select('name, description, duration_minutes, price').eq('clinic_id', clinic.id).eq('active', true).order('name'),
     admin.from('knowledge_base').select('title, category, content').eq('clinic_id', clinic.id).order('category').limit(200),
     admin
       .from('messages')
@@ -94,20 +113,34 @@ export async function generateReply(input: EngineInput): Promise<string> {
     nowText,
   });
 
-  const messages = toClaudeMessages(((history ?? []) as HistoryRow[]).reverse());
-  if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
+  const turns = toClaudeMessages(((history ?? []) as HistoryRow[]).reverse());
+  if (turns.length === 0 || turns[turns.length - 1].role !== 'user') {
     throw new AiUnavailableError('failed');
   }
 
-  const claude = getClient();
-  const toolCtx = { admin, clinic, conversationId };
+  const toolCtx: ToolContext = { admin, clinic, conversationId };
+
+  if (provider === 'groq') {
+    // A Claude model name left in the settings should not be sent to Groq.
+    const requested = settings?.model ?? '';
+    const model = requested && !requested.startsWith('claude') ? requested : GROQ_DEFAULT_MODEL;
+    return runGroq({ system, turns, model, maxTokens, toolCtx });
+  }
+
+  const model = settings?.model && !settings.model.startsWith('llama') ? settings.model : ANTHROPIC_DEFAULT_MODEL;
+  return runAnthropic({ system, turns, model, maxTokens, toolCtx });
+}
+
+async function runAnthropic(opts: { system: string; turns: ChatTurn[]; model: string; maxTokens: number; toolCtx: ToolContext }): Promise<string> {
+  const claude = getAnthropicClient();
+  const messages: Anthropic.MessageParam[] = opts.turns.map((t) => ({ role: t.role, content: t.content }));
 
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const response = await claude.messages.create({
-        model: settings?.model || 'claude-haiku-5-5',
-        max_tokens: settings?.max_response_tokens ?? 400,
-        system,
+        model: opts.model,
+        max_tokens: opts.maxTokens,
+        system: opts.system,
         tools: TOOL_DEFINITIONS,
         messages,
       });
@@ -117,7 +150,7 @@ export async function generateReply(input: EngineInput): Promise<string> {
         const results: Anthropic.ToolResultBlockParam[] = [];
         for (const block of response.content) {
           if (block.type !== 'tool_use') continue;
-          const output = await executeTool(block.name, block.input, toolCtx);
+          const output = await executeTool(block.name, block.input, opts.toolCtx);
           results.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(output) });
         }
         messages.push({ role: 'user', content: results });
@@ -147,4 +180,71 @@ export async function generateReply(input: EngineInput): Promise<string> {
   }
 }
 
+async function runGroq(opts: { system: string; turns: ChatTurn[]; model: string; maxTokens: number; toolCtx: ToolContext }): Promise<string> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new AiUnavailableError('not_configured');
 
+  const tools = toOpenAiTools(TOOL_DEFINITIONS);
+  const convo: OpenAiMessage[] = [{ role: 'system', content: opts.system }, ...opts.turns.map((t) => ({ role: t.role, content: t.content }))];
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    const data = await postGroq(key, {
+      model: opts.model,
+      messages: convo,
+      tools,
+      tool_choice: 'auto',
+      max_tokens: opts.maxTokens,
+      temperature: 0.2,
+    });
+
+    const msg = data.choices?.[0]?.message;
+    const calls = msg?.tool_calls ?? [];
+
+    if (calls.length > 0) {
+      convo.push({ role: 'assistant', content: msg?.content ?? null, tool_calls: calls });
+      for (const call of calls) {
+        const output = await executeTool(call.function.name, parseToolArgs(call.function.arguments), opts.toolCtx);
+        convo.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(output) });
+      }
+      continue;
+    }
+
+    const text = (msg?.content ?? '').trim();
+    if (!text) throw new AiUnavailableError('failed');
+    return text;
+  }
+  throw new AiUnavailableError('failed');
+}
+
+function parseToolArgs(raw: string): unknown {
+  try {
+    return JSON.parse(raw || '{}');
+  } catch {
+    return {};
+  }
+}
+
+async function postGroq(key: string, body: unknown): Promise<GroqResponse> {
+  let res: Response;
+  try {
+    res = await fetch(GROQ_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    console.error('[ai] Groq network error', err instanceof Error ? err.message : err);
+    throw new AiUnavailableError('failed');
+  }
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    console.error('[ai] Groq API error', res.status, detail.slice(0, 300));
+    if (res.status === 429 || res.status === 503) throw new AiUnavailableError('busy');
+    if (res.status === 401 || res.status === 403) throw new AiUnavailableError('not_configured');
+    throw new AiUnavailableError('failed');
+  }
+
+  return (await res.json()) as GroqResponse;
+}
